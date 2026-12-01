@@ -13,14 +13,15 @@
     stap voor stap afgespeeld, zodat MQTT en de klok blijven lopen.
   - MQTT-payloads worden veilig gekopieerd (geen buffer-overflows meer).
   - OTA-updates via ArduinoOTA (hostnaam revspace-klok.local).
-  - Wifi-portal (WiFiManager): lukt verbinden met de opgeslagen wifi een paar
-    minuten niet, dan start AP "revspace-klok" waarop je een ander netwerk kunt
-    instellen. Zonder bezoekers sluit het portal weer en probeert de klok de
-    oude wifi opnieuw. De klok blijft ondertussen gewoon lopen.
+  - Instelportal (WiFiManager, open AP "revspace-klok", http://192.168.4.1):
+    wifi en MQTT-server instellen. Gaat open met de GPIO0-knop (nog een keer
+    drukken sluit hem). Zonder bezoekers sluit het portal na 5 minuten. De klok
+    blijft ondertussen lopen. Valt de wifi weg, dan verbindt hij zelf opnieuw.
 */
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
+#include <LittleFS.h>
 #include <ArduinoOTA.h>
 #include <PubSubClient.h>
 #include <WiFiManager.h>
@@ -29,26 +30,27 @@
 #include <Sixteen.h>
 
 // ---------- Instellingen ----------
-// Standaard-wifi, alleen gebruikt als er nog niets opgeslagen is (eerste boot).
-// Daarna onthoudt de ESP het netwerk dat hij het laatst gebruikt heeft.
-const char* WIFI_SSID = "revspace-pub-2.4ghz";
-const char* WIFI_PASS = "";
+// Wifi wordt ingesteld via het portal; de ESP onthoudt het netwerk zelf.
 
 const char* HOSTNAME = "revspace-klok";  // mDNS/OTA-naam en naam van het portal-AP
 
-// Wachtwoorden komen uit secrets.ini (via build_flags)
+// OTA-wachtwoord komt uit secrets.ini (via build_flags)
 #ifndef OTA_PASSWORD
 #error "OTA_PASSWORD ontbreekt: maak secrets.ini aan (zie secrets.example.ini)"
 #endif
-#ifndef PORTAL_PASSWORD
-#error "PORTAL_PASSWORD ontbreekt: maak secrets.ini aan (zie secrets.example.ini)"
-#endif
 
-const uint32_t WIFI_GRACE_MS     = 3UL * 60 * 1000;  // zo lang offline voor het portal opent
+const uint8_t  PORTAL_BUTTON_PIN = 0;  // GPIO0 (flash-knop), actief laag
+
 const uint16_t PORTAL_TIMEOUT_S  = 5 * 60;           // portal zonder bezoekers sluit na 5 min
 
-const char* MQTT_SERVER = "mosquitto.space.revspace.nl";
-const uint16_t MQTT_PORT = 1883;
+// MQTT-standaardwaarden; aan te passen via het portal (opgeslagen in /mqtt.cfg)
+struct MqttConfig {
+  char server[64] = "mosquitto.space.revspace.nl";
+  char port[6]    = "1883";
+  char user[32]   = "";
+  char pass[64]   = "";
+} mqttCfg;
+const char* MQTT_CFG_FILE = "/mqtt.cfg";
 
 const char* TOPIC_STATE    = "revspace/state";
 const char* TOPIC_NOMZ     = "revspace/button/nomz";
@@ -309,7 +311,10 @@ void mqttTick() {
   lastMqttAttempt = millis();
 
   Serial.print("MQTT verbinden... ");
-  if (mqtt.connect(mqttClientId)) {
+  bool ok = mqttCfg.user[0]
+    ? mqtt.connect(mqttClientId, mqttCfg.user, mqttCfg.pass)
+    : mqtt.connect(mqttClientId);
+  if (ok) {
     Serial.println("ok");
     mqtt.publish("revspace/espkrant", "hello world");
     static bool resetReported = false;
@@ -327,9 +332,120 @@ void mqttTick() {
   }
 }
 
+// ---------- MQTT-config in flash ----------
+static void readLine(File& f, char* dst, size_t size) {
+  String line = f.readStringUntil('\n');
+  line.trim();
+  strncpy(dst, line.c_str(), size - 1);
+  dst[size - 1] = '\0';
+}
+
+void loadMqttConfig() {
+  File f = LittleFS.open(MQTT_CFG_FILE, "r");
+  if (!f) {
+    Serial.println("Geen MQTT-config opgeslagen, standaardwaarden");
+    return;
+  }
+  readLine(f, mqttCfg.server, sizeof(mqttCfg.server));
+  readLine(f, mqttCfg.port, sizeof(mqttCfg.port));
+  readLine(f, mqttCfg.user, sizeof(mqttCfg.user));
+  readLine(f, mqttCfg.pass, sizeof(mqttCfg.pass));
+  f.close();
+}
+
+void saveMqttConfig() {
+  File f = LittleFS.open(MQTT_CFG_FILE, "w");
+  if (!f) {
+    Serial.println("MQTT-config opslaan mislukt");
+    return;
+  }
+  f.printf("%s\n%s\n%s\n%s\n", mqttCfg.server, mqttCfg.port, mqttCfg.user, mqttCfg.pass);
+  f.close();
+}
+
+void applyMqttConfig() {
+  int port = atoi(mqttCfg.port);
+  if (port <= 0 || port > 65535) port = 1883;
+  mqtt.disconnect();
+  mqtt.setServer(mqttCfg.server, port);
+  lastMqttAttempt = 0;  // meteen opnieuw verbinden
+  Serial.printf("MQTT-server: %s:%d%s\n", mqttCfg.server, port, mqttCfg.user[0] ? " (met login)" : "");
+}
+
 // ---------- Wifi + portal ----------
-uint32_t offlineSince = 0;
 uint32_t lastPortalNotice = 0;
+
+WiFiManagerParameter* pServer;
+WiFiManagerParameter* pPort;
+WiFiManagerParameter* pUser;
+WiFiManagerParameter* pPass;
+
+void onPortalParamsSaved() {
+  auto copy = [](char* dst, size_t size, WiFiManagerParameter* p) {
+    strncpy(dst, p->getValue(), size - 1);
+    dst[size - 1] = '\0';
+  };
+  copy(mqttCfg.server, sizeof(mqttCfg.server), pServer);
+  copy(mqttCfg.port, sizeof(mqttCfg.port), pPort);
+  copy(mqttCfg.user, sizeof(mqttCfg.user), pUser);
+  copy(mqttCfg.pass, sizeof(mqttCfg.pass), pPass);
+  saveMqttConfig();
+  applyMqttConfig();
+}
+
+void setupPortal() {
+  pServer = new WiFiManagerParameter("mqtt_server", "MQTT-server", mqttCfg.server, sizeof(mqttCfg.server) - 1);
+  pPort   = new WiFiManagerParameter("mqtt_port", "MQTT-poort", mqttCfg.port, sizeof(mqttCfg.port) - 1,
+                                     "type='number' min='1' max='65535'");
+  pUser   = new WiFiManagerParameter("mqtt_user", "MQTT-gebruiker (optioneel)", mqttCfg.user, sizeof(mqttCfg.user) - 1);
+  pPass   = new WiFiManagerParameter("mqtt_pass", "MQTT-wachtwoord (optioneel)", mqttCfg.pass, sizeof(mqttCfg.pass) - 1,
+                                     "type='password'");
+  wm.addParameter(pServer);
+  wm.addParameter(pPort);
+  wm.addParameter(pUser);
+  wm.addParameter(pPass);
+  wm.setParamsPage(true);  // MQTT op een eigen pagina, los van wifi
+  wm.setSaveParamsCallback(onPortalParamsSaved);
+
+  // Bewust zonder "update": het portal heeft geen wachtwoord, firmware gaat via OTA.
+  const char* menu[] = {"wifi", "param", "info", "restart", "exit"};
+  wm.setMenu(menu, sizeof(menu) / sizeof(menu[0]));
+
+  wm.setConfigPortalBlocking(false);
+  wm.setConfigPortalTimeout(PORTAL_TIMEOUT_S);
+  wm.setTitle("RevSpace klok");
+  wm.setHostname(HOSTNAME);
+}
+
+void startPortal(const char* reason) {
+  Serial.printf("Portal starten (%s)\n", reason);
+  lastPortalNotice = 0;
+  wm.startConfigPortal(HOSTNAME, nullptr);  // open AP, niet-blokkerend
+}
+
+// GPIO0-knop: indrukken opent het portal, nog een keer drukken sluit het.
+void buttonTick() {
+  static bool lastState = HIGH;
+  static uint32_t changedAt = 0;
+  static bool handled = false;
+
+  bool state = digitalRead(PORTAL_BUTTON_PIN);
+  if (state != lastState) {
+    lastState = state;
+    changedAt = millis();
+    handled = false;
+    return;
+  }
+  if (state == LOW && !handled && millis() - changedAt > 50) {
+    handled = true;
+    if (wm.getConfigPortalActive()) {
+      Serial.println("Knop: portal sluiten");
+      wm.stopConfigPortal();
+    } else {
+      startPortal("knop");
+    }
+  }
+}
 
 void wifiTick() {
   if (wm.getConfigPortalActive()) {
@@ -337,11 +453,10 @@ void wifiTick() {
       Serial.println("Portal: nieuw netwerk opgeslagen en verbonden");
     }
     if (!wm.getConfigPortalActive()) {
-      // Portal gesloten (timeout of opgeslagen): opnieuw met opgeslagen wifi
       Serial.println("Portal gesloten");
       WiFi.mode(WIFI_STA);
-      WiFi.begin();
-      offlineSince = millis();
+      if (WiFi.status() != WL_CONNECTED) WiFi.begin();  // opgeslagen wifi opnieuw
+      lastShownSecond = -1;
     } else if (qCount == 0 && !playing && millis() - lastPortalNotice > 30000) {
       lastPortalNotice = millis();
       char msg[48];
@@ -350,18 +465,7 @@ void wifiTick() {
     }
     return;
   }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    offlineSince = 0;
-    return;
-  }
-
-  if (offlineSince == 0) offlineSince = millis();
-  if (millis() - offlineSince > WIFI_GRACE_MS) {
-    Serial.println("Geen wifi, portal starten");
-    lastPortalNotice = 0;
-    wm.startConfigPortal(HOSTNAME, PORTAL_PASSWORD);  // niet-blokkerend
-  }
+  // Buiten het portal regelt de ESP het herverbinden zelf (setAutoReconnect).
 }
 
 // ---------- OTA ----------
@@ -411,30 +515,34 @@ void setup() {
 
   snprintf(mqttClientId, sizeof(mqttClientId), "revspace-klok-%06x", ESP.getChipId());
 
+  pinMode(PORTAL_BUTTON_PIN, INPUT_PULLUP);
+
+  LittleFS.begin();  // formatteert zelf als er nog geen bestandssysteem is
+  loadMqttConfig();
+
   WiFi.persistent(true);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.hostname(HOSTNAME);
-  if (WiFi.SSID().length() == 0) {
-    WiFi.begin(WIFI_SSID, WIFI_PASS);  // eerste boot: standaardnetwerk opslaan
-  } else {
+  if (WiFi.SSID().length() > 0) {
     WiFi.begin();  // opgeslagen netwerk
+    Serial.printf("Wifi: verbinden met %s\n", WiFi.SSID().c_str());
+  } else {
+    Serial.println("Wifi: nog geen netwerk ingesteld, druk op de GPIO0-knop voor het portal");
   }
-  Serial.printf("Wifi: verbinden met %s\n", WiFi.SSID().c_str());
 
-  wm.setConfigPortalBlocking(false);
-  wm.setConfigPortalTimeout(PORTAL_TIMEOUT_S);
-  wm.setTitle("RevSpace klok");
+  setupPortal();
 
   settimeofday_cb(onTimeSet);
   configTime(TZ_INFO, "pool.ntp.org", "nl.pool.ntp.org", "time.cloudflare.com");
 
-  mqtt.setServer(MQTT_SERVER, MQTT_PORT);
+  applyMqttConfig();
   mqtt.setCallback(onMqttMessage);
   mqtt.setSocketTimeout(5);
 }
 
 void loop() {
+  buttonTick();
   wifiTick();
   otaTick();
   mqttTick();

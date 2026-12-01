@@ -18,7 +18,7 @@ Firmware voor de 16-segment klok / ESP-krant van [RevSpace](https://revspace.nl)
 - **Veilige MQTT-afhandeling.** Payloads worden veilig gekopieerd en de client-ID is uniek per chip. Sensoralarmen komen hooguit eens per 10 minuten en de deurbel gaat voor alles.
 - **Geen crashes meer door een ontbrekende `return`** in functies met een returntype (in de oude code `ntpsync()` en `sendNTPpacket()`).
 - **OTA-updates** via `revspace-klok.local`.
-- **Wifi-portal.** Lukt verbinden 3 minuten niet, dan start access point `revspace-klok` om een ander netwerk in te stellen. Komt er 5 minuten niemand op het portal, dan sluit het en probeert de klok de opgeslagen wifi opnieuw.
+- **Instelportal.** Open access point `revspace-klok` (geen wachtwoord), met daarin de wifi- en MQTT-instellingen (server, poort en eventueel een login). Het portal gaat open als je op de GPIO0-knop drukt (nog een keer drukken sluit het). Het gaat niet vanzelf open: valt de wifi weg, dan verbindt de klok zelf opnieuw met het opgeslagen netwerk. Zonder bezoekers sluit het na 5 minuten. Firmware-updates via het portal zijn bewust uitgeschakeld, die gaan alleen via OTA.
 - **Reset-reden.** Na een herstart publiceert de klok op `revspace/espkrant/reset` waarom hij opnieuw is opgestart.
 
 ## MQTT-topics
@@ -35,7 +35,7 @@ Firmware voor de 16-segment klok / ESP-krant van [RevSpace](https://revspace.nl)
 
 Nodig: [PlatformIO](https://platformio.org).
 
-1. Kopieer `secrets.example.ini` naar `secrets.ini` en vul een OTA-wachtwoord en een portal-wachtwoord in (minstens 8 tekens).
+1. Kopieer `secrets.example.ini` naar `secrets.ini` en vul een OTA-wachtwoord in.
 2. De eerste keer flash je via serieel: met een USB-serieeladapter op 3,3 V, en GPIO0 aan GND tijdens het opstarten.
    ```
    pio run -t upload
@@ -46,6 +46,12 @@ Nodig: [PlatformIO](https://platformio.org).
    pio run -e esp12f_ota -t upload
    ```
    Werkt mDNS niet op het netwerk, zet dan het IP-adres bij `upload_port` in `platformio.ini`.
+
+## Instellen
+
+Druk op de GPIO0-knop en verbind met wifi-netwerk `revspace-klok`. De instelpagina opent vanzelf, anders ga je naar http://192.168.4.1.
+- **Configure WiFi**: kies het netwerk waar de klok op moet.
+- **Setup**: MQTT-server, poort en eventueel gebruiker en wachtwoord. Standaard is dat `mosquitto.space.revspace.nl:1883` zonder login.
 
 Pinnen (GPIO): data 5, klok 4, 2, 14, 12 en 13, één klokpin per displaymodule van links naar rechts.
 
